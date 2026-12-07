@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -1034,6 +1034,120 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// The shortest time between two INFO lines of content given up.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last INFO line about it, so a pool losing
+/// pages shows in the log of every build (the frame line below is DEBUG
+/// only, and its own window counters are compiled out of a release build)
+/// without a line each second.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first), at most once a
+    /// [`GIVEN_UP_EVERY`]; the bytes start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        self.seen = total;
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since))
+    }
+
+    /// Whether bytes are kept for a later line.
+    fn held(&self) -> bool {
+        self.pending != 0
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+/// The total as of the last report, so the common case (nothing given up
+/// since) knows that without the lock. Distinct from [`GivenUp::seen`],
+/// which moves on the reports that do take it.
+static GIVEN_UP_SEEN: AtomicU64 = AtomicU64::new(0);
+/// [`GivenUp::held`] as of the last report, so a report with nothing given
+/// up and nothing held skips the lock. Without it, bytes held back by the
+/// throttle would wait for the next one, and be lost if the pool never gave
+/// up another page.
+static GIVEN_UP_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether a report must take [`GIVEN_UP`]'s lock: its total has moved
+/// since the last one, or bytes are held for a later line.
+///
+/// The second half is not an optimisation to skip: without it a report whose
+/// total has not moved would return early and the held bytes would wait for
+/// the next page given up, which on a quiet pool may never come.
+fn must_note(total: u64, seen: u64, held: bool) -> bool {
+    total != seen || held
+}
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(now: std::time::Instant) -> Option<(u64, Option<std::time::Duration>)> {
+    let total = crate::mips::given_up_bytes();
+    let held = GIVEN_UP_HELD.load(Relaxed);
+    if !must_note(total, GIVEN_UP_SEEN.load(Relaxed), held) {
+        return None;
+    }
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let said = g.note(now, total);
+    GIVEN_UP_HELD.store(g.held(), Relaxed);
+    GIVEN_UP_SEEN.store(total, Relaxed);
+    said
+}
+
+/// The INFO line of `bytes` of loaded textures' pages given up `since` the
+/// last line (`None`: since the start).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it.
+/// What it does say is where the bytes went, because that is the part a
+/// reader of the log would otherwise have to infer from silence.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the layer started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1041,6 +1155,13 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    // Content the pool gave back to the system while refusing nothing: the
+    // case an INFO line about refusals (#631) cannot cover, and the common
+    // one once the pool rests at its budget rather than at it. Above the
+    // DEBUG return below, so it is in every build.
+    if let Some((bytes, since)) = given_up_since(std::time::Instant::now()) {
+        tracing::info!("{}", given_up_line(bytes, since));
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
@@ -1155,5 +1276,71 @@ mod tests {
             );
             assert_eq!(resting.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn content_given_up_while_nothing_is_refused_says_a_line_at_most_once_a_minute() {
+        const MIB: u64 = 1 << 20;
+        let t0 = std::time::Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up since the start: no line, however many reports.
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0 + std::time::Duration::from_secs(3), 0), None);
+        // The first bytes given up say a line at once, the whole window.
+        assert_eq!(g.note(t0 + std::time::Duration::from_secs(10), 8 * MIB), Some((8 * MIB, None)));
+        // Then the throttle holds, but the bytes are kept, not dropped.
+        assert_eq!(g.note(t0 + std::time::Duration::from_secs(30), 12 * MIB), None);
+        // A report one millisecond early is still too early.
+        assert_eq!(
+            g.note(
+                t0 + GIVEN_UP_EVERY + std::time::Duration::from_secs(10)
+                    - std::time::Duration::from_millis(1),
+                20 * MIB
+            ),
+            None
+        );
+        // At the minute the window's bytes go out together. (The gap is
+        // from when the last line was said, at t0 + 10 s.)
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY + std::time::Duration::from_secs(10), 20 * MIB),
+            Some((12 * MIB, Some(GIVEN_UP_EVERY)))
+        );
+        // A report where the total did not move says nothing, even once the
+        // throttle has expired.
+        assert_eq!(g.note(t0 + std::time::Duration::from_secs(150), 20 * MIB), None);
+        // The next window counts from where the last line left the total,
+        // and says how long it has been since that line.
+        assert_eq!(
+            g.note(t0 + std::time::Duration::from_secs(200), 28 * MIB),
+            Some((8 * MIB, Some(std::time::Duration::from_secs(130))))
+        );
+    }
+
+    #[test]
+    fn a_line_about_given_up_content_says_the_window_and_its_limit() {
+        let first = given_up_line(3 << 20, None);
+        assert!(first.contains("3.0 MB"), "{first}");
+        assert!(first.contains("since the layer started"), "{first}");
+        // It must not claim anything about refusals: that is #631's line.
+        assert!(!first.contains("nothing refused"), "{first}");
+        assert!(first.contains("committed"), "{first}");
+        let later = given_up_line((3 << 20) + (1 << 19), Some(GIVEN_UP_EVERY));
+        assert!(later.contains("3.5 MB"), "{later}");
+        assert!(later.contains("in the last 60 s"), "{later}");
+    }
+
+    #[test]
+    fn a_report_whose_total_has_not_moved_still_takes_the_lock_while_bytes_are_held() {
+        // The bug this guards: a fast path that only asked whether the total
+        // moved would return before the lock, and bytes held back by the
+        // throttle would then wait for the next page given up - which on a
+        // pool that has gone quiet may never come.
+        const MIB: u64 = 1 << 20;
+        // Nothing given up since the last report and nothing held.
+        assert!(!must_note(20 * MIB, 20 * MIB, false));
+        // Given up since the last report.
+        assert!(must_note(21 * MIB, 20 * MIB, false));
+        // Not moved, but bytes held for a later line.
+        assert!(must_note(20 * MIB, 20 * MIB, true));
     }
 }
