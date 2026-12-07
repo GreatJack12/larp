@@ -1067,7 +1067,13 @@ impl GivenUp {
         // Saturating: the total counts from the start, so this cannot go
         // back, but a garbage figure must not panic a debug build.
         self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
-        self.seen = total;
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
         if self.pending == 0 {
             return None;
         }
@@ -1109,6 +1115,13 @@ fn must_note(total: u64, seen: u64, held: bool) -> bool {
 /// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
 /// given up to say now, or `None` if no line is due.
 ///
+/// Called today from one place at a time: [`line`] runs off the meter's frame,
+/// which the presenter's lock already serialises. It does not rely on that.
+/// The total is sampled before the lock, so with more than one caller an older
+/// sample could reach [`GivenUp::note`] after a newer one; both `seen` figures
+/// are monotonic (`max`), so the worst case is a needless lock rather than a
+/// double count.
+///
 /// The window figure has to be a difference taken here. `mips` counts the
 /// total since the start in every build ([`crate::mips::given_up_bytes`]),
 /// but the per-window counters for the same quantity beside it
@@ -1123,7 +1136,10 @@ fn given_up_since(now: std::time::Instant) -> Option<(u64, Option<std::time::Dur
     let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
     let said = g.note(now, total);
     GIVEN_UP_HELD.store(g.held(), Relaxed);
-    GIVEN_UP_SEEN.store(total, Relaxed);
+    // `max` for the same reason as `GivenUp::seen`: a stale sample storing its
+    // smaller total here would only cost the next report a pointless lock, but
+    // keeping it monotonic costs nothing and keeps the two figures agreeing.
+    GIVEN_UP_SEEN.fetch_max(total, Relaxed);
     said
 }
 
@@ -1342,5 +1358,26 @@ mod tests {
         assert!(must_note(21 * MIB, 20 * MIB, false));
         // Not moved, but bytes held for a later line.
         assert!(must_note(20 * MIB, 20 * MIB, true));
+    }
+
+    #[test]
+    fn an_older_report_arriving_late_does_not_count_its_bytes_twice() {
+        // The total is sampled before the lock, so with more than one caller
+        // an older sample can reach `note` after a newer one. `seen` must then
+        // stay at the larger figure, or the next report sees a fall, adds the
+        // difference again, and the line overstates what was given up.
+        const MIB: u64 = 1 << 20;
+        let t0 = std::time::Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None)));
+        // A stale sample of 8 MiB arrives after the 10 MiB one. Nothing new was
+        // given up, so it must neither say a line nor move `seen` back.
+        assert_eq!(g.note(t0 + std::time::Duration::from_secs(1), 8 * MIB), None);
+        assert_eq!(g.seen, 10 * MIB);
+        // The next genuine rise counts only the bytes beyond 10 MiB.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
+            Some((2 * MIB, Some(GIVEN_UP_EVERY)))
+        );
     }
 }
