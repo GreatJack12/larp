@@ -1240,46 +1240,26 @@ impl GivenUp {
         self.said = Some(now);
         Some((std::mem::take(&mut self.pending), since, first))
     }
-
-    /// Whether bytes are kept for a later line.
-    fn held(&self) -> bool {
-        self.pending != 0
-    }
 }
 
 static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
-/// The total as of the last report, so the common case (nothing given up
-/// since) knows that without the lock. Distinct from [`GivenUp::seen`],
-/// which moves on the reports that do take it.
-static GIVEN_UP_SEEN: AtomicU64 = AtomicU64::new(0);
-/// [`GivenUp::held`] as of the last report, so a report with nothing given
-/// up and nothing held skips the lock. Without it, bytes held back by the
-/// throttle would wait for the next one, and be lost if the pool never gave
-/// up another page.
-static GIVEN_UP_HELD: AtomicBool = AtomicBool::new(false);
-
-/// Whether a report must take [`GIVEN_UP`]'s lock: its total has moved
-/// since the last one, or bytes are held for a later line.
-///
-/// The second half is not an optimisation to skip: without it a report whose
-/// total has not moved would return early and the held bytes would wait for
-/// the next page given up, which on a quiet pool may never come.
-///
-/// Named apart from [`must_note`] above, which is the same question for the
-/// refusals' own figures.
-fn must_note_given_up(total: u64, seen: u64, held: bool) -> bool {
-    total != seen || held
-}
 
 /// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
 /// given up to say now, or `None` if no line is due.
 ///
-/// Called today from one place at a time: [`line`] runs off the meter's frame,
-/// which the presenter's lock already serialises. It does not rely on that.
-/// The total is sampled before the lock, so with more than one caller an older
-/// sample could reach [`GivenUp::note`] after a newer one; both `seen` figures
-/// are monotonic (`max`), so the worst case is a needless lock rather than a
-/// double count.
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
 ///
 /// The window figure has to be a difference taken here. `mips` counts the
 /// total since the start in every build ([`crate::mips::given_up_bytes`]),
@@ -1290,18 +1270,10 @@ fn given_up_since(
     now: std::time::Instant,
 ) -> Option<(u64, Option<std::time::Duration>, bool)> {
     let total = crate::mips::given_up_bytes();
-    let held = GIVEN_UP_HELD.load(Relaxed);
-    if !must_note_given_up(total, GIVEN_UP_SEEN.load(Relaxed), held) {
-        return None;
-    }
     let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
-    let said = g.note(now, total);
-    GIVEN_UP_HELD.store(g.held(), Relaxed);
-    // `max` for the same reason as `GivenUp::seen`: a stale sample storing its
-    // smaller total here would only cost the next report a pointless lock, but
-    // keeping it monotonic costs nothing and keeps the two figures agreeing.
-    GIVEN_UP_SEEN.fetch_max(total, Relaxed);
-    said
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
 }
 
 /// The line of `bytes` of loaded textures' pages given up `since` the last
@@ -1648,18 +1620,34 @@ mod tests {
     }
 
     #[test]
-    fn a_report_whose_total_has_not_moved_still_takes_the_lock_while_bytes_are_held() {
-        // The bug this guards: a fast path that only asked whether the total
-        // moved would return before the lock, and bytes held back by the
-        // throttle would then wait for the next page given up - which on a
-        // pool that has gone quiet may never come.
+    fn a_report_whose_total_has_not_moved_still_says_the_bytes_it_holds() {
+        // The bug this guards, in both the shapes it had: a report that
+        // only asked whether the total moved would skip the lock, and bytes
+        // held back by the throttle would wait for the next page given up -
+        // which on a pool that has gone quiet may never come. Reading the
+        // "held" flag beside the total as two relaxed atomics let a report
+        // read a stale "not held" against a fresh total and skip the lock
+        // with bytes held, so the lock is now taken on every report.
         const MIB: u64 = 1 << 20;
-        // Nothing given up since the last report and nothing held.
-        assert!(!must_note_given_up(20 * MIB, 20 * MIB, false));
-        // Given up since the last report.
-        assert!(must_note_given_up(21 * MIB, 20 * MIB, false));
-        // Not moved, but bytes held for a later line.
-        assert!(must_note_given_up(20 * MIB, 20 * MIB, true));
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up yet: the lock changes nothing.
+        assert_eq!(g.note(t0, 0), None);
+        // The first bytes go out at once, so the window opens.
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // More bytes inside the throttle are held, not said.
+        assert_eq!(g.note(t0 + Duration::from_secs(5), 20 * MIB), None);
+        // The total then does not move at all. A report whose fast path
+        // asked "did it move, and is anything held?" could answer "no" with
+        // a stale flag and never take the lock again; taking it, the held
+        // bytes go out as soon as the throttle allows, with no further page
+        // given up needed.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 20 * MIB),
+            Some((10 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // And with them said, further reports with nothing new are quiet.
+        assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
     }
 
     #[test]
